@@ -24,6 +24,7 @@
 
 #include "openmouse.h"
 #include <shellapi.h>   // CommandLineToArgvW — not pulled in by WIN32_LEAN_AND_MEAN
+#include <algorithm>
 #include <atomic>
 #include <set>
 #include <thread>
@@ -51,6 +52,9 @@ std::set<HANDLE>          g_deadKeyboards;
 int                       g_activeSeat = 0;  // owns the real system cursor
 HWND                      g_hwnd = nullptr;
 bool                      g_captureActive = false;
+bool                      g_demoMode = false;
+bool                      g_demoAutoBind = false;
+std::map<std::wstring, int> g_demoFamilies;
 
 std::atomic<uint64_t>     g_heartbeat{0};
 std::atomic<bool>         g_running{true};
@@ -575,6 +579,8 @@ void HandleButton(int seat, USHORT flags, USHORT data) {
 
 // ---------------------------------------------------------------- raw input
 
+std::wstring MouseFamily(std::wstring path);
+
 void OnRawMouse(HANDLE dev, const RAWMOUSE& m) {
     // Our own injected input returns through this very path, with a NULL
     // device handle and our signature in ulExtraInformation. Verified by
@@ -588,6 +594,21 @@ void OnRawMouse(HANDLE dev, const RAWMOUSE& m) {
     if (g_deadMice.count(dev))                { return; }   // ghost interface
 
     auto it = g_mouseSeat.find(dev);
+    if (g_demoAutoBind && it == g_mouseSeat.end()) {
+        if (!m.lLastX && !m.lLastY && !m.usButtonFlags) return;
+        const auto path = DevicePathFromHandle(dev);
+        const auto family = MouseFamily(path);
+        if (family.empty() || g_demoFamilies.count(family) ||
+            g_demoFamilies.size() >= static_cast<size_t>(g_cfg.seatCount)) {
+            g_deadMice.insert(dev);
+            return;
+        }
+        const int seat = static_cast<int>(g_demoFamilies.size());
+        g_demoFamilies.emplace(family, seat);
+        g_cfg.mouseBinding.emplace(path, seat);
+        it = g_mouseSeat.emplace(dev, seat).first;
+        LogLine(L"[demo] auto-identified mouse %d: %s", seat, FriendlyNameFromPath(path).c_str());
+    }
     // Unbound devices drive seat 0 rather than being dropped, so plugging in a
     // new mouse never leaves the user with dead hardware.
     const int seat = (it != g_mouseSeat.end()) ? it->second : 0;
@@ -937,6 +958,9 @@ void ApplyBindings() {
             if (it != g_cfg.mouseBinding.end()) {
                 g_mouseSeat[d.handle] = it->second;
                 LogLine(L"[bind] mouse    seat %d  %s", it->second, d.friendlyName.c_str());
+            } else if (g_demoAutoBind) {
+                // Wait for actual input before assigning an unconfirmed collection.
+                continue;
             } else if (haveMouseCfg) {
                 // Measured bindings exist, so an unmatched interface is a
                 // ghost collection of already-bound hardware. Kill it rather
@@ -970,7 +994,7 @@ void ApplyBindings() {
             ++autoKeyboard;
         }
     }
-    if (!haveMouseCfg)
+    if (!haveMouseCfg && !g_demoAutoBind)
         LogLine(L"[warn] no measured bindings — run openmouse.exe --identify");
 }
 
@@ -1131,19 +1155,26 @@ int RunProbe() {
     }
     LogLine(L"  NOLEGACY registered  : yes");
 
-    Sleep(300);
-    POINT target{ before.x + 120, before.y + 60 };
+    const RECT screen = VirtualScreenRect();
+    POINT target{ before.x + (before.x + 120 < screen.right ? 120 : -120),
+                  before.y + (before.y + 60 < screen.bottom ? 60 : -60) };
     ClampToVirtualScreen(target);
-    SendMouseAt(target, MOUSEEVENTF_MOVE);
-    Sleep(300);
 
     POINT after{};
-    GetCursorPos(&after);
+    bool moved = false;
+    // A physical movement can land between the injection and the readback.
+    // Read back immediately and allow a few attempts before declaring failure.
+    for (int attempt = 0; attempt < 3 && !moved; ++attempt) {
+        SendMouseAt(target, MOUSEEVENTF_MOVE);
+        GetCursorPos(&after);
+        moved = labs(after.x - target.x) <= 2 && labs(after.y - target.y) <= 2;
+        if (!moved) Sleep(10);
+    }
     LogLine(L"  cursor after SendInput: %ld,%ld  (wanted %ld,%ld)",
             after.x, after.y, target.x, target.y);
 
-    const bool moved = (labs(after.x - target.x) <= 2 && labs(after.y - target.y) <= 2);
     UnregisterCapture();
+    DestroyWindow(hwnd);
     SetCursorPos(before.x, before.y);
 
     LogLine(L"");
@@ -1172,6 +1203,7 @@ int RunProbe() {
 
 struct EchoStats {
     int total = 0, nullDev = 0, tagged = 0, moves = 0, buttons = 0;
+    int unfiltered = 0;
     std::map<HANDLE, int> byDevice;
     ULONG_PTR sampleExtra = 0;
     bool sawExtra = false;
@@ -1179,6 +1211,7 @@ struct EchoStats {
 
 EchoStats g_echo;
 bool      g_echoRecording = false;
+std::set<HANDLE> g_echoPhysicalMice;
 
 LRESULT CALLBACK EchoWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_INPUT && g_echoRecording) {
@@ -1191,10 +1224,18 @@ LRESULT CALLBACK EchoWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 auto* ri = reinterpret_cast<RAWINPUT*>(buf);
                 if (ri->header.dwType == RIM_TYPEMOUSE) {
                     const RAWMOUSE& rm = ri->data.mouse;
+                    // The probe only injects absolute motion and never clicks.
+                    // Ignore ordinary relative motion and buttons from known hardware.
+                    if (g_echoPhysicalMice.count(ri->header.hDevice) &&
+                        rm.ulExtraInformation != kInjectTag &&
+                        (rm.usButtonFlags || !(rm.usFlags & MOUSE_MOVE_ABSOLUTE)))
+                        return DefWindowProcW(h, m, w, l);
                     ++g_echo.total;
                     g_echo.byDevice[ri->header.hDevice]++;
                     if (ri->header.hDevice == nullptr)          ++g_echo.nullDev;
                     if (rm.ulExtraInformation == kInjectTag)    ++g_echo.tagged;
+                    if (ri->header.hDevice && rm.ulExtraInformation != kInjectTag)
+                        ++g_echo.unfiltered;
                     if (rm.usButtonFlags)                       ++g_echo.buttons;
                     else                                        ++g_echo.moves;
                     if (!g_echo.sawExtra) { g_echo.sampleExtra = rm.ulExtraInformation; g_echo.sawExtra = true; }
@@ -1218,7 +1259,7 @@ void PumpFor(DWORD ms) {
     }
 }
 
-int RunProbeEcho() {
+int RunProbeEcho(bool demo = false) {
     LogLine(L"openMouse — injection feedback probe");
     LogLine(L"");
     LogLine(L"  Question: does input this process injects come back to it as WM_INPUT?");
@@ -1242,6 +1283,11 @@ int RunProbeEcho() {
         LogLine(L"FAIL: RIDEV_NOLEGACY registration rejected.");
         return 1;
     }
+    if (demo) {
+        for (const auto& device : EnumerateDevices()) {
+            if (device.type == RIM_TYPEMOUSE) g_echoPhysicalMice.insert(device.handle);
+        }
+    }
 
     // Step 1 — the decisive test. Inject one move and see whether it returns.
     // Deliberately a pure MOUSEEVENTF_MOVE and no buttons: a synthetic click
@@ -1258,6 +1304,7 @@ int RunProbeEcho() {
     const int  afterMove   = g_echo.total;
     const int  moveTagged  = g_echo.tagged;
     const int  moveNullDev = g_echo.nullDev;
+    const int  unfilteredMove = g_echo.unfiltered;
     LogLine(L"        echoed events: %d   hDevice==NULL: %d   tag matched: %d",
             afterMove, moveNullDev, moveTagged);
     if (g_echo.sawExtra)
@@ -1275,13 +1322,14 @@ int RunProbeEcho() {
     PumpFor(700);
     g_echoRecording = false;
     const int afterSetPos = g_echo.total;
+    const int unfilteredSetPos = g_echo.unfiltered;
     LogLine(L"        echoed events: %d   tag matched: %d", afterSetPos, g_echo.tagged);
 
     // Step 3 — only needed to disambiguate a negative result. If nothing
     // echoed, we must rule out "this window receives no raw input at all"
     // before concluding "injection does not feed back".
     int baseline = -1;
-    if (afterMove == 0 && afterSetPos == 0) {
+    if (afterMove == 0 && afterSetPos == 0 && !demo) {
         LogLine(L"  [3/3] Nothing echoed. Confirming the window is not simply deaf —");
         LogLine(L"        MOVE A MOUSE NOW, 4 seconds...");
         g_echo = EchoStats{};
@@ -1293,17 +1341,23 @@ int RunProbeEcho() {
                 baseline, (unsigned long long)g_echo.byDevice.size());
         for (const auto& kv : g_echo.byDevice)
             LogLine(L"          hDevice=%p  events=%d", kv.first, kv.second);
-    } else {
+    } else if (afterMove || afterSetPos) {
         LogLine(L"  [3/3] Skipped — injection already echoed, window is clearly live.");
     }
 
     UnregisterCapture();
+    DestroyWindow(hwnd);
+    g_echoPhysicalMice.clear();
     SetCursorPos(before.x, before.y);
 
     LogLine(L"");
     LogLine(L"  ---------------- verdict ----------------");
 
     if (afterMove > 0 || afterSetPos > 0) {
+        if (demo && (unfilteredMove || unfilteredSetPos)) {
+            LogLine(L"  FAIL — a possible synthetic event could not be distinguished from hardware.");
+            return 4;
+        }
         LogLine(L"  FEEDBACK CONFIRMED — this process sees its own injected input.");
         LogLine(L"    SendInput echo=%d   SetCursorPos echo=%d", afterMove, afterSetPos);
         LogLine(L"    Unfiltered, the engine loops on the first click: inject ->");
@@ -1323,6 +1377,10 @@ int RunProbeEcho() {
         return 11;
     }
 
+    if (demo) {
+        LogLine(L"  No feedback observed from either synthetic motion test.");
+        return 0;
+    }
     if (baseline == 0) {
         LogLine(L"  INCONCLUSIVE — no injected echo AND no hardware events.");
         LogLine(L"    Cannot tell 'injection does not feed back' apart from");
@@ -1885,7 +1943,7 @@ void TrayMenu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | MF_DISABLED, kTrayCmdAbout, header);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kTrayCmdIdentify, L"Re-identify devices…");
+    if (!g_demoMode) AppendMenuW(menu, MF_STRING, kTrayCmdIdentify, L"Re-identify devices…");
     AppendMenuW(menu, MF_STRING, kTrayCmdLog,      L"Open log folder");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdStop,     L"Stop openMouse\tCtrl+Alt+Shift+Q");
@@ -1921,8 +1979,9 @@ void TrayMenu(HWND hwnd) {
     }
 }
 
-int RunMain(HINSTANCE inst) {
+int RunMain(HINSTANCE inst, const Config* demoConfig = nullptr) {
     SetUnhandledExceptionFilter(EmergencyRestore);
+    g_demoMode = demoConfig != nullptr;
 
     // A clip rect survives the death of the process that set it, so a
     // previous instance killed hard enough to outrun its janitor can leave
@@ -1930,7 +1989,8 @@ int RunMain(HINSTANCE inst) {
     // anything else — this build normally holds no clip at all.
     ClipCursor(nullptr);
 
-    g_cfg.Load(Config::DefaultPath());
+    if (demoConfig) g_cfg = *demoConfig;
+    else g_cfg.Load(Config::DefaultPath());
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
@@ -1981,7 +2041,14 @@ int RunMain(HINSTANCE inst) {
     for (int i = 0; i < g_cfg.seatCount; ++i)
         g_overlay[i].Show(hidden || i != 0);
 
-    if (!RegisterCapture(g_hwnd, g_cfg.captureKeyboards)) return 1;
+    if (g_runSeconds > 0 && !SetTimer(g_hwnd, 2, (UINT)g_runSeconds * 1000, nullptr)) {
+        RestoreSystemCursor();
+        return 1;
+    }
+    if (!RegisterCapture(g_hwnd, g_cfg.captureKeyboards)) {
+        RestoreSystemCursor();
+        return 1;
+    }
 
     // The gate is what stops physical clicks reaching apps alongside our
     // injections. Without it every click is delivered twice, so its failure
@@ -1993,6 +2060,7 @@ int RunMain(HINSTANCE inst) {
         UnregisterCapture();
         if (g_gateThreadId) PostThreadMessageW(g_gateThreadId, WM_QUIT, 0, 0);
         gate.join();
+        RestoreSystemCursor();
         return 1;
     }
 
@@ -2009,7 +2077,6 @@ int RunMain(HINSTANCE inst) {
 
     if (g_runSeconds > 0) {
         LogLine(L"Auto-exit in %d seconds.", g_runSeconds);
-        SetTimer(g_hwnd, 2, (UINT)g_runSeconds * 1000, nullptr);
     }
 
     std::thread watchdog(WatchdogThread);
@@ -2044,6 +2111,53 @@ int RunRestoreCursor() {
     return ok ? 0 : 1;
 }
 
+// Numbered HID collections on the same receiver can look like separate mice.
+// During automatic discovery, the first active collection in a family owns its pointer.
+std::wstring MouseFamily(std::wstring path) {
+    CharUpperBuffW(path.data(), static_cast<DWORD>(path.size()));
+    const auto first = path.find(L'#');
+    if (first == std::wstring::npos) return {};
+    const auto end = (std::min)({path.find(L'#', first + 1), path.find(L"&MI_"),
+                                 path.find(L"&COL")});
+    return path.substr(0, end);
+}
+
+int RunDemo(HINSTANCE inst) {
+    Config config;
+    std::vector<DeviceInfo> mice;
+    for (const auto& device : EnumerateDevices()) {
+        if (device.type == RIM_TYPEMOUSE) mice.push_back(device);
+    }
+    LogLine(L"[demo] detected %llu mouse interfaces", (unsigned long long)mice.size());
+    if (mice.size() < 2) {
+        LogLine(L"[demo] stopped: Windows must expose two mouse inputs. Connect a second mouse and retry.");
+        return 1;
+    }
+
+    g_demoAutoBind = mice.size() > 2;
+    if (!g_demoAutoBind) {
+        config.mouseBinding.emplace(mice[0].path, 0);
+        config.mouseBinding.emplace(mice[1].path, 1);
+    }
+
+    const int probe = RunProbe();
+    const int echo = probe == 0 ? RunProbeEcho(true) : -1;
+    if (probe != 0 || (echo != 0 && echo != 10 && echo != 11)) {
+        const wchar_t* message = probe != 0
+            ? L"Windows did not accept the test cursor movement. The demo is off."
+            : L"Windows returned input the demo could not safely distinguish from its own. The demo is off.";
+        LogLine(L"[demo] stopped: %s", message);
+        return 1;
+    }
+
+    if (g_runSeconds <= 0) g_runSeconds = 60;
+    const int result = RunMain(inst, &config);
+    if (result != 0) {
+        LogLine(L"[demo] stopped: the two-cursor engine could not start (%d).", result);
+    }
+    return result;
+}
+
 } // namespace
 } // namespace om
 
@@ -2060,6 +2174,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return 1;
     std::wstring mode;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
@@ -2128,5 +2243,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         om::LogLine(L"  Log file: %%APPDATA%%\\openMouse\\openmouse.log");
         return 0;
     }
-    return om::RunMain(inst);
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\openMouse.PortableDemo");
+    if (!instance) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(instance);
+        om::LogLine(L"[demo] already running.");
+        return 1;
+    }
+    const int result = om::RunDemo(inst);
+    CloseHandle(instance);
+    return result;
 }
